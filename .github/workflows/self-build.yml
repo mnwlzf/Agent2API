@@ -1,0 +1,214 @@
+name: self-build
+
+# 自建（fork / 私有副本）构建：在**本仓库自己的 runner** 上构建 Docker 镜像，
+# 推送到 GHCR（`ghcr.io/<owner>/<repo>`）。GHCR 用仓库自带的 GITHUB_TOKEN，
+# 不需要任何手配 secret；可选再配 Docker Hub 两个 secret 同时推一份。
+#
+# ── 为什么单独一个文件，而不是改 build.yml ───────────────────────
+# 上游把七个平台的编译搬到了专用构建账号（`Agent2Builder/agent2api-releases`），
+# 本仓库的 `build.yml` 现在只做一件事：推 `v*` tag 后发一条
+# `repository_dispatch`，靠 `BUILDER_DISPATCH_TOKEN` 触发那边的 `release.yml`；
+# 镜像构建（原 `docker.yml`）也整体搬到了构建仓库，推的是 Docker Hub / GHCR
+# 的官方命名空间。
+#
+# fork / 自建副本没有那把令牌（也不该有），于是推 tag 只会得到一条
+# 「派发失败」的红 run，什么产物都没有。本文件补上「不依赖任何上游账号与
+# 密钥」的那一半：镜像直接在本仓库构建，推到自己账号的 GHCR。
+#
+# `build.yml` 的派发在未配置令牌时会自行跳过并保持绿色，两个工作流互不干扰。
+# 将来若接回官方构建仓库，删掉本文件即可。
+#
+# ── 产出（镜像标签随事件不同）─────────────────────────────────
+#   推 `main` 分支 / 手动 Run workflow →  ghcr.io/<owner>/<repo>:dev
+#                                        ghcr.io/<owner>/<repo>:dev-<commit 前 7 位>
+#   推 `v3.6.1` tag                   →  ghcr.io/<owner>/<repo>:3.6.1
+#                                        ghcr.io/<owner>/<repo>:latest
+#   推 `v3.6.1-beta.1` tag            →  ghcr.io/<owner>/<repo>:3.6.1-beta.1
+#                                        ghcr.io/<owner>/<repo>:beta
+#
+#   预发布只滚 `:beta`，**不移动 `:latest`** —— 与官方镜像同一口径：跟着
+#   `:beta` 的人才收到 beta，正式用户不会被 beta 顶掉。
+#
+#   可选：仓库里配了 `DOCKERHUB_USERNAME` + `DOCKERHUB_TOKEN` 两个 secret 时，
+#   同一批标签再推一份 `docker.io/<user>/agent2api:<tag>`（服务器拉 ghcr.io
+#   不顺时的退路）。不配就只推 GHCR，行为不变。
+#
+# ── 为什么是多架构 ────────────────────────────────────────────
+# 服务器/VPS 以 amd64 为主，但 arm64 机器（NAS、部分云主机、Apple Silicon
+# 本机）也有。`linux/amd64,linux/arm64` 一次推出 manifest list，拉取时按宿主
+# 架构自动选。
+#
+# 编译本身不跑 QEMU：Dockerfile 的 builder 阶段固定在 `$BUILDPLATFORM`
+# （amd64）上，arm64 用 aarch64 交叉工具链编译（见 Dockerfile 的说明）；
+# 只有**运行时阶段**的 `apt-get install`（ca-certificates / curl）在 arm64
+# 上要靠 QEMU 模拟，几秒钟的事。
+#
+# ── 首次使用（fork 场景）──────────────────────────────────────
+#   1. 仓库 Settings → Actions → General：确认 Actions 没有被禁用
+#      （fork 首次打开可能显示「Workflows aren't being run on this forked
+#      repository」，点一次启用即可）；
+#   2. 同一页底部的 Workflow permissions 选 "Read and write permissions" ——
+#      本工作流要 `packages: write` 推 GHCR。若只给只读，登录 GHCR 或 push
+#      会报 `denied: installation not allowed to Write organization package`
+#      / `Resource not accessible by integration`；
+#   3. GHCR 的包**默认是私有的**（即使是公开仓库）。要在服务器上匿名拉取，
+#      到 个人 / 组织 → Packages → 该包 → Package settings → Change
+#      visibility → Public；不想公开就 `docker login ghcr.io` 用 PAT
+#      （勾 `read:packages`）后再拉。
+#   4. 可选：Settings → Secrets and variables → Actions 添加
+#      `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`（Docker Hub 的 Access Token，
+#      权限 Read & Write），即可同时推 Docker Hub。
+#
+# ── 服务器上怎么用 ────────────────────────────────────────────
+#   # 私有包先登录（公开包可跳过）
+#   echo "<PAT>" | docker login ghcr.io -u <你的账号> --password-stdin
+#
+#   docker pull ghcr.io/<owner>/<repo>:dev
+#   docker tag  ghcr.io/<owner>/<repo>:dev agent2api:local
+#   docker compose up -d          # 仓库自带 compose 的 image 就是 agent2api:local
+#
+#   # 若配了 Docker Hub，等价写法：
+#   docker pull <dockerhub-user>/agent2api:dev
+#
+#   或者把 compose 里 `build: .` / `image:` 改成你的镜像地址，长期跟版本走：
+#   image: ghcr.io/<owner>/<repo>:latest
+#
+# ⚠️ 自建镜像的「软件更新」：容器内一键更新会从官网取官方包替换容器里的
+#    文件（AGENT2API_SELF_UPDATE=1 默认开启），等于把你的自建镜像改回官方版。
+#    只想跟自己的镜像走，就在 compose 里设 AGENT2API_SELF_UPDATE=0，用
+#    `docker compose pull && docker compose up -d` 升级。
+#
+# ── 不构建什么 ────────────────────────────────────────────────
+#   · 服务端 tar.gz / zip 裸机包、桌面端安装包、Android APK / iOS IPA：
+#     自建 Docker 部署用不到。Android 直接用官方 APK 即可 —— 它能直连任意
+#     网关（设置 → 服务器地址填 IP / 域名 + 端口），不需要自己签一个。
+#
+# ── 发版口径 ──────────────────────────────────────────────────
+# 本文件不写更新日志、不建 Release、不上报官网 / CDN —— 只产出镜像。
+# 镜像版本取自 tag（`v` 前缀去掉），不读仓库里的 package.json 版本号。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    # 只改文档 / 脚本的提交不重新烤镜像；tag 推送**不受** paths 过滤影响
+    paths:
+      - 'desktop-tauri/**'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'licenses/**'
+      - 'LICENSE'
+      - '.github/workflows/self-build.yml'
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  # 推 GHCR 的包需要写权限；GITHUB_TOKEN 自动获得，无需额外 secret
+  packages: write
+
+jobs:
+  docker:
+    name: 构建并推送镜像
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 构建不需要回写仓库，凭据留在 checkout 里只会被后续步骤继承
+          persist-credentials: false
+
+      # arm64 运行时阶段的 RUN（apt-get）要靠 QEMU；编译阶段不经过它
+      - name: 设置 QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: 设置 buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: 登录 GHCR
+        run: |
+          set -euo pipefail
+          echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # Docker Hub 是可选的退路（例如服务器拉 ghcr.io 不顺时）。不配这两个
+      # secret 就完全跳过，不影响 GHCR 那条主线。
+      - name: 检查可选的 Docker Hub 凭据
+        id: hub
+        env:
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${HUB_USER:-}" ] && [ -n "${HUB_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            echo "→ 已配置 Docker Hub 凭据，将同时推送 docker.io/<user>/agent2api"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "→ 未配置 DOCKERHUB_USERNAME / DOCKERHUB_TOKEN，只推 GHCR"
+          fi
+
+      - name: 登录 Docker Hub（可选）
+        if: steps.hub.outputs.enabled == 'true'
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login docker.io -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin
+
+      - name: 构建并推送
+        env:
+          # Docker 引用必须小写；仓库名可能带大写（Agent2API）
+          IMAGE: ghcr.io/${{ github.repository }}
+          PUSH_HUB: ${{ steps.hub.outputs.enabled }}
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE,,}"
+
+          # 标签按事件决定，规则见文件头
+          version=""
+          tags=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            tags+=("$image:$version")
+            case "$version" in
+              *-*) tags+=("$image:beta") ;;   # 预发布：只滚 beta，不碰 latest
+              *)   tags+=("$image:latest") ;;
+            esac
+          else
+            short="${GITHUB_SHA::7}"
+            tags+=("$image:dev" "$image:dev-$short")
+          fi
+
+          # 可选：同一批标签也推到 Docker Hub（镜像名 agent2api）
+          all_tags=("${tags[@]}")
+          if [ "${PUSH_HUB:-false}" = "true" ]; then
+            hub="docker.io/${HUB_USER,,}/agent2api"
+            for tag in "${tags[@]}"; do
+              all_tags+=("${hub}:${tag##*:}")
+            done
+          fi
+
+          args=()
+          for tag in "${all_tags[@]}"; do
+            args+=(--tag "$tag")
+          done
+
+          echo "→ 构建 linux/amd64,linux/arm64 并推送："
+          printf '   %s\n' "${all_tags[@]}"
+
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --push \
+            "${args[@]}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.version=${version:-dev}" \
+            --cache-from type=gha,scope=docker-image \
+            --cache-to type=gha,mode=max,scope=docker-image \
+            .
+
+          echo "→ 完成。拉取："
+          if [ "${PUSH_HUB:-false}" = "true" ]; then
+            printf '   docker pull %s\n' "${tags[0]}" "${hub}:${tags[0]##*:}"
+          else
+            printf '   docker pull %s\n' "${tags[0]}"
+          fi

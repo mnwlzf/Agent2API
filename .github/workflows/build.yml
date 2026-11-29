@@ -141,7 +141,26 @@ jobs:
           echo "sha=$TARGET_SHA" >> "$GITHUB_OUTPUT"
           echo "准备派发构建：版本 $VERSION（ref: $REF, commit: $TARGET_SHA）"
 
+      # fork / 自建副本通常没有这把令牌 —— 没有它时这一步明确跳过，job 保持绿色，
+      # 否则每次推 tag 都会得到一条「派发失败」的红 run，看起来像项目坏了。
+      # 自建镜像构建见 `.github/workflows/self-build.yml`（直接在本仓库推 GHCR）。
+      - name: 检查上游派发令牌
+        id: token
+        env:
+          TOKEN: ${{ secrets.BUILDER_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -n "${TOKEN:-}" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "→ 已配置 BUILDER_DISPATCH_TOKEN，按上游流程派发到构建仓库"
+          else
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "→ 未配置 BUILDER_DISPATCH_TOKEN（fork / 自建仓库的常见情况），跳过上游派发。"
+            echo "  Docker 镜像由 .github/workflows/self-build.yml 在本仓库构建并推送 GHCR。"
+          fi
+
       - name: 强制门禁：等待并确认当前提交的前端产物与后端单元测试全部通过
+        if: steps.token.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET_SHA: ${{ steps.meta.outputs.sha }}
@@ -212,6 +231,7 @@ jobs:
           exit 1
 
       - name: 派发到构建仓库
+        if: steps.token.outputs.skip != 'true'
         uses: peter-evans/repository-dispatch@v3
         with:
           token: ${{ secrets.BUILDER_DISPATCH_TOKEN }}
@@ -220,4 +240,5 @@ jobs:
           client-payload: '{"ref": "${{ steps.meta.outputs.ref }}", "version": "${{ steps.meta.outputs.version }}"}'
 
       - name: 提示去哪看进度
+        if: steps.token.outputs.skip != 'true'
         run: echo "构建在 https://github.com/Agent2Builder/agent2api-releases/actions"
